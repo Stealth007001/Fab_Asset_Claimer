@@ -1,5 +1,43 @@
 # Changelog
 
+## Normal V1.07 and Blaze V1.02 - November 2026 (rate-limit and network release)
+Found from a real run: Fab answered with HTTP 429 and asked for a 10-minute break.
+- Fab's `Retry-After` (seconds or date) is parsed and always respected, capped at 1 hour.
+- Network resilience: every request has a 30 s time-out and up to 3 automatic retries (yellow `[NET]`); if the network
+  stays down the script stops with a clear message and still saves its report. Big downloads running at the same time
+  (for example an AI tool installer) can cause this.
+- WAIT messages tell you not to scroll, click or download while Fab asked for a long break.
+Blaze only:
+- Presets lowered after the real-world 429: BLAZE = up to 3 at once / 300 ms, FAST = up to 2 at once / 700 ms.
+- Soft start: begins with ONE claim and speeds up every 20 s of calm; each pushback lowers the ceiling Blaze will climb
+  back to, so it learns the speed Fab accepts.
+- If Fab asks for a break of 5 minutes or more, Blaze switches to PATIENT mode immediately.
+- Documentation: new troubleshooting rows (the red 429 / AxiosError lines come from the browser and Fab's own page code).
+
+## Normal V1.06 and Blaze V1.01 - November 2026 (security + reliability release)
+Security hardening (found in a security review):
+- CSV injection fixed: asset titles that start with = + - @ can no longer run as spreadsheet formulas;
+  control and text-direction characters are stripped.
+- Untrusted data validated: only UUID item IDs and plain offer IDs are accepted, search parameters and cursors are
+  checked, and every request is restricted to https://www.fab.com/i/ (egress allow-list).
+- Browser storage validated and fail-safe (poisoned or unavailable storage can no longer crash the script).
+- Single-instance lock: only one copy (any tab, either edition) can run at a time.
+- Report no longer contains the page #fragment; malformed addresses are handled.
+- New SECURITY.md, risk register, SHA256SUMS.txt and "verify your download" instructions.
+Reliability fixes (assets not being added):
+- Refusals are no longer remembered forever: earlier versions could permanently skip items that had only failed once.
+- Items that Fab's data merely *flags* as owned are no longer saved to the permanent memory.
+- The saved page position is no longer resumed by default (the list is read from page 1; remembered items are
+  skipped quickly). Pages with nothing to claim are skipped faster.
+- Start-up memory audit: 3 remembered items are re-checked with Fab; a wrong memory is detected and ignored.
+- "Why nothing was claimed" explanation, and fabForgetMemory() to reset the memory.
+- The page's own search is used even when the page address has no ?is_free=1 (free-only is still forced).
+Blaze only:
+- If Fab keeps pushing back, Blaze now switches to PATIENT mode (one item every 6-12 s) instead of stopping, and only
+  stops if Fab still pushes back at that speed.
+- If Fab refuses claims while several run at once, Blaze switches to one claim at a time and retries those items.
+- Note: tested against simulated Fab responses, not yet on every live page.
+
 ## Blaze V1.00 - November 2026 (new, separate file)
 - New fast edition: `Fab_Asset_Claimer_Blaze_V1.00.js` (guide: `docs/Fab_Asset_Claimer_Blaze_V1.00.pdf`).
 - Claims several items at once (presets FAST = 2, BLAZE = 4) with no fixed waiting time.

@@ -1,5 +1,5 @@
 /* =========================================================================
- * Fab Asset Claimer  V1.05
+ * Fab Asset Claimer  V1.07
  * Creator : Shailesh R. Narnaware
  * Purpose : Patiently adds FREE assets on Fab.com to your library. Works on
  *           seller pages (e.g. Quixel Megascans) and on free-category pages.
@@ -11,7 +11,7 @@
  * Report  : A CSV report of every session is saved to your Downloads folder.
  * ========================================================================= */
 (async () => {
-  const VERSION = 'V1.05';
+  const VERSION = 'V1.07';
 
   // ---------------- SETTINGS (all times in milliseconds) ----------------
   const CFG = {
@@ -25,7 +25,12 @@
     BACKOFF_MAX: 1800000,           // longest wait after repeated 429s (30 min)
     MAX_THROTTLE_HITS: 5,           // abort after this many 429s in a row
     MAX_CONSEC_FAILS: 5,            // abort after this many failed items in a row
-    STATE_CHUNK: 6                  // items per "already owned?" check request
+    STATE_CHUNK: 6,                 // items per "already owned?" check request
+    AUDIT_SAMPLE: 3,                // remembered items re-checked at the start (0 = off)
+    RECHECK_ALL: false,             // true = ignore the memory, let Fab decide for every item
+    RESUME_SAVED_POSITION: false,   // true = continue from the page position saved last time
+    NET_RETRIES: 3,                 // tries again after a network problem (internet hiccup)
+    REQUEST_TIMEOUT: 30000          // give up on a single request after this long (30 s)
   };
   // ----------------------------------------------------------------------
 
@@ -45,6 +50,80 @@
     else console.log(...args);
   }
 
+
+  // ---------- security helpers ----------
+  const ORIGIN = 'https://www.fab.com';
+  const UID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;     // item IDs are UUIDs
+  const OFFER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+  const okUid = (u) => typeof u === 'string' && UID_RE.test(u);
+  // strips control characters and "right-to-left override" tricks, limits the length
+  const cleanText = (v, max = 200) => String(v === undefined || v === null ? '' : v)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
+    .trim().slice(0, max);
+  const safeDecode = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
+  // browser storage that can never crash the script (falls back to memory)
+  const mem = new Map();
+  const lsGet = (k) => {
+    try { return localStorage.getItem(k); } catch (e) { return mem.has(k) ? mem.get(k) : null; }
+  };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { mem.set(k, v); } };
+  const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) { mem.delete(k); } };
+  const validSession = (o) => !!o && typeof o === 'object' && typeof o.id === 'string' &&
+    typeof o.start === 'string' && !Number.isNaN(new Date(o.start).getTime()) &&
+    Array.isArray(o.rows) && o.rows.length <= 50000 &&
+    o.rows.every((r) => r && typeof r === 'object' && typeof r.uid === 'string');
+  function cleanParams(src) {                     // only plain, short search parameters
+    const p = new URLSearchParams();
+    for (const [k, v] of src) {
+      if (/^[a-z][a-z0-9_]{0,31}$/i.test(k) && v.length <= 200 && !/[\u0000-\u001F]/.test(v)) {
+        p.append(k, v);
+      }
+    }
+    return p;
+  }
+  // every request must stay on https://www.fab.com/i/... (and may not hang forever)
+  async function safeFetch(url, opts) {
+    let u;
+    try { u = new URL(url); }
+    catch (e) { throw new Fatal('Blocked a request with an invalid address.'); }
+    if (u.origin !== ORIGIN || !u.pathname.startsWith('/i/')) {
+      throw new Fatal(`Blocked a request to an unexpected address (${u.origin}${u.pathname}).`);
+    }
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), CFG.REQUEST_TIMEOUT) : null;
+    try { return await fetch(u.href, ctl ? { ...opts, signal: ctl.signal } : opts); }
+    finally { if (timer) clearTimeout(timer); }
+  }
+  // retries a request after an internet problem (timeouts, dropped connection)
+  async function netFetch(url, opts) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await safeFetch(url, opts); }
+      catch (e) {
+        if (e instanceof Fatal) throw e;
+        const why = e && e.name === 'AbortError' ? 'request timed out' : cleanText(e && e.message, 60);
+        if (attempt >= CFG.NET_RETRIES) {
+          throw new Fatal(`Network problem: fab.com could not be reached after ${attempt + 1} ` +
+            `tries (${why}). Check your internet connection (a big download running at the ` +
+            'same time can cause this), then run the script again.');
+        }
+        const wait = [2000, 6000, 15000][attempt] || 15000;
+        say('warn', 'NET', `Connection problem (${why}). Retrying in ${Math.round(wait / 1000)} s ` +
+            `(${attempt + 1}/${CFG.NET_RETRIES})...`);
+        await new Promise((r) => setTimeout(r, wait));
+        if (window.stopClaim) throw new Fatal('Stopped by user');
+      }
+    }
+  }
+  // "Retry-After" from Fab, in milliseconds (seconds or a date), capped at 1 hour
+  const retryAfterMs = (res) => {
+    const h = res.headers.get('retry-after');
+    if (!h) return 0;
+    const n = Number(h);
+    if (!Number.isNaN(n)) return Math.min(Math.max(n, 0), 3600) * 1000;
+    const d = Date.parse(h);
+    return Number.isNaN(d) ? 0 : Math.min(Math.max(d - Date.now(), 0), 3600000);
+  };
+
   if (location.hostname !== 'www.fab.com') {
     say('err', 'STOP', 'Open a https://www.fab.com/... page (with www) first, then run the script.');
     return;
@@ -60,10 +139,18 @@
     'browser window, (2) click "Add to My Library" by hand on one free item and accept any ' +
     'terms window, (3) run the script again. If it repeats, wait a few hours first.';
 
-  const load = (k) => new Set(JSON.parse(localStorage.getItem(k) || '[]'));
-  const save = (k, s) => localStorage.setItem(k, JSON.stringify([...s]));
-  const done = load(DONE_KEY);
-  const failed = load(FAIL_KEY);
+  const load = (k) => {
+    try {
+      const a = JSON.parse(lsGet(k) || '[]');
+      return new Set(Array.isArray(a) ? a.filter(okUid).slice(0, 200000) : []);
+    } catch (e) { return new Set(); }
+  };
+  const save = (k, s) => lsSet(k, JSON.stringify([...s]));
+  const done = load(DONE_KEY);        // items this script CLAIMED, or Fab confirmed as owned
+  const failed = new Set();           // refused items: this session only, retried next run
+  lsDel(FAIL_KEY);                    // older versions remembered refusals forever - forget them
+  const ownedSeen = new Set();        // items Fab's data calls owned (not remembered between runs)
+  let recheckAll = CFG.RECHECK_ALL;
 
   window.stopClaim = false;   // type  stopClaim = true  in the Console to stop
 
@@ -106,8 +193,8 @@
   const pageParams = new URLSearchParams(location.search);
   const sellerM = location.pathname.match(/\/sellers\/([^/?#]+)/);
   const catM = location.pathname.match(/\/category\/([^/?#]+)/);
-  const sellerName = sellerM ? decodeURIComponent(sellerM[1].replace(/\+/g, ' ')) : null;
-  const catSlug = catM ? decodeURIComponent(catM[1]) : null;
+  const sellerName = sellerM ? safeDecode(sellerM[1].replace(/\+/g, ' ')) : null;
+  const catSlug = catM ? safeDecode(catM[1]) : null;
   const scopeLabel = sellerName ? `seller "${sellerName}"`
                    : catSlug ? `category "${catSlug}"` : 'this page';
 
@@ -124,7 +211,12 @@
   }
 
   // ---------- CSV session report ----------
-  const q = (v) => `"${String(v === undefined || v === null ? '' : v).replace(/"/g, '""')}"`;
+  const FORMULA_START = /^[=+\-@\t\r]/;     // spreadsheet formulas (CSV injection)
+  const q = (v) => {
+    let t = cleanText(v === undefined || v === null ? '' : v, 500);
+    if (FORMULA_START.test(t)) t = `'${t}`;
+    return `"${t.replace(/"/g, '""')}"`;
+  };
   const line = (arr) => arr.map(q).join(',');
 
   function buildCsv(s) {
@@ -181,10 +273,10 @@
   // If an earlier session was cut off (page closed/refreshed), save its report now
   function recoverOldReport() {
     try {
-      const raw = localStorage.getItem(SESSION_KEY);
+      const raw = lsGet(SESSION_KEY);
       if (!raw) return;
       const old = JSON.parse(raw);
-      if (old && !old.saved && old.rows && old.rows.length) {
+      if (validSession(old) && !old.saved && old.rows.length) {
         say('info', 'RECOVER', 'The previous session was interrupted - saving its report now.');
         downloadReport(old, '_RECOVERED');
       }
@@ -250,7 +342,7 @@
     let backoff = CFG.BACKOFF_START;
     for (let hits = 0; hits < CFG.MAX_THROTTLE_HITS; hits++) {
       if (window.stopClaim) throw new Fatal('Stopped by user');
-      const res = await fetch(url, {
+      const res = await netFetch(url, {
         credentials: 'include',
         ...opts,
         headers: {
@@ -263,10 +355,12 @@
         throw new Fatal(`HTTP ${res.status}. ${LOGIN_HELP}`);
       }
       if (res.status === 429) {
-        const ra = Number(res.headers.get('retry-after')) * 1000 || 0;
+        const ra = retryAfterMs(res);
         const wait = Math.max(ra, backoff) * (1 + Math.random() * 0.2);
         say('warn', 'WAIT', `Fab says "too many requests" (${hits + 1}/${CFG.MAX_THROTTLE_HITS}). ` +
-            `Cooling down for ${mins(wait)} min, then continuing automatically. Nothing to do.`);
+            `Cooling down for ${mins(wait)} min, then continuing automatically. Nothing to do.` +
+            (wait >= 300000 ? ' Fab asked for a long break: please do not scroll, click or run ' +
+              'big downloads in the meantime.' : ''));
         await sleepShow(wait, (left) =>
           `Fab asked to slow down - cooling down, ${clock(left)} left`, 'warn');
         backoff = Math.min(backoff * 2, CFG.BACKOFF_MAX);
@@ -282,7 +376,7 @@
   // ---------- login check ----------
   async function verifyLogin(sampleUid) {
     try {
-      const r = await fetch(`${STATES_URL}?listing_ids=${sampleUid}`, {
+      const r = await safeFetch(`${STATES_URL}?listing_ids=${sampleUid}`, {
         credentials: 'include',
         headers: { accept: 'application/json, text/plain, */*', 'x-csrftoken': csrf() }
       });
@@ -309,11 +403,10 @@
     for (let i = names.length - 1; i >= 0; i--) {
       let u;
       try { u = new URL(names[i]); } catch (e) { continue; }
-      if (u.searchParams.get('is_free') !== '1') continue;
       if (sellerName && !hasValue(u.searchParams, sellerName)) continue;
       if (catSlug && !hasValue(u.searchParams, catSlug)) continue;
       u.searchParams.delete('cursor');
-      return u.searchParams;
+      return cleanParams(u.searchParams);
     }
     return null;
   }
@@ -323,7 +416,7 @@
     const p = new URLSearchParams();
     if (sellerName) { p.set('seller', sellerName); p.set('sort_by', 'listingTypeWeight'); }
     if (catSlug) p.set('listing_types', catSlug);
-    for (const [k, v] of pageParams) {
+    for (const [k, v] of cleanParams(pageParams)) {
       if (k === 'lang' || k === 'cursor' || k.startsWith('utm_')) continue;
       p.set(k, v);
     }
@@ -410,16 +503,21 @@
   const isZero = (v) => v === 0 || v === '0' || v === '0.00';
   const looksFree = (l) => [l.priceInfo && l.priceInfo.price, l.price].some(isZero) ? 1 : 0;
 
-  async function claim(listItem, state) {
+  const refusalSamples = [];                       // first different refusals, for diagnosis
+  let ownedSig = null;                             // learned "you already own it" reply
+  const sigOf = (status, txt) =>
+    `${status}|${String(txt).slice(0, 80).replace(/[0-9a-f-]{8,}|\d+/gi, '#')}`;
+
+  async function claim(listItem, state, opts = {}) {
     if (!loggedSearchFields) {
       loggedSearchFields = true;
       say('info', 'INFO', 'Ownership-like fields in search data: ' +
           (ownershipFields(listItem).join(' | ').slice(0, 300) || '(none)'));
     }
-    const f0 = ownedFlag(state) || ownedFlag(listItem);
+    const f0 = opts.ignoreFlags ? null : (ownedFlag(state) || ownedFlag(listItem));
     if (f0) {
       noteOwned(f0);
-      return { ok: true, owned: true, noRequest: true, note: `flag ${f0}` };
+      return { ok: true, owned: true, flagged: true, noRequest: true, note: `flag ${f0}` };
     }
 
     const dRes = await call(listItem.uid);              // 1) item details -> real offerId
@@ -430,41 +528,69 @@
       say('info', 'INFO', 'Ownership-like fields in detail data: ' +
           (ownershipFields(detail).join(' | ').slice(0, 300) || '(none)'));
     }
-    const f2 = ownedFlag(detail);
-    if (f2) { noteOwned(f2); return { ok: true, owned: true, note: `flag ${f2}` }; }
+    const f2 = opts.ignoreFlags ? null : ownedFlag(detail);
+    if (f2) { noteOwned(f2); return { ok: true, owned: true, flagged: true, note: `flag ${f2}` }; }
 
-    const licenses = detail.licenses || [];
+    const licenses = Array.isArray(detail.licenses) ? detail.licenses : [];
     if (!licenses.length) return { ok: false, why: 'Fab lists no licence for this item' };
     const ordered = [...licenses].sort((a, b) =>
       (looksFree(b) - looksFree(a)) ||
       ((b.slug === 'professional') - (a.slug === 'professional'))).slice(0, 3);
     await sleep(rand([800, 2000]));                     // small human-like pause
 
-    let lastWhy = '';
+    let lastWhy = '', lastSig = '';
     for (const lic of ordered) {                        // 2) add to library
-      if (!lic.offerId) continue;
+      if (!lic.offerId || !OFFER_RE.test(String(lic.offerId))) continue;
       const fd = new FormData();
       fd.append('offer_id', lic.offerId);
       const cRes = await call(`${listItem.uid}/add-to-library`, { method: 'POST', body: fd });
-      if (cRes.ok) return { ok: true, note: `license ${lic.slug || '?'}` };
+      if (cRes.ok) return { ok: true, note: `license ${cleanText(lic.slug, 30) || '?'}` };
       const txt = await cRes.text();
-      lastWhy = `Fab refused (HTTP ${cRes.status}) ${txt.slice(0, 120)}`;
-      if (/already|owned|exist/i.test(txt) || cRes.status === 409) {
+      lastSig = sigOf(cRes.status, txt);
+      lastWhy = `Fab refused (HTTP ${cRes.status}) ${cleanText(txt, 120)}`;
+      if (/already|owned|exist/i.test(txt) || cRes.status === 409 || lastSig === ownedSig) {
         return { ok: true, owned: true, note: 'server said already owned' };
       }
     }
-    return { ok: false, why: lastWhy || 'no usable offer for this item' };
+    return { ok: false, why: lastWhy || 'no usable offer for this item', sig: lastSig };
   }
 
   // ---------- main ----------
+  // Only one copy may run at a time (this tab, another tab, or the other edition).
+  const INSTANCE = Math.random().toString(36).slice(2);
+  const LOCK_KEY = 'srn_fab_lock';
+  const lockOwner = () => {
+    try {
+      const v = JSON.parse(lsGet(LOCK_KEY) || 'null');
+      return v && typeof v.t === 'number' ? v : null;
+    } catch (e) { return null; }
+  };
+  const takeLock = () => lsSet(LOCK_KEY, JSON.stringify({ id: INSTANCE, t: Date.now() }));
+  const other = lockOwner();
+  if (other && other.id !== INSTANCE && Date.now() - other.t < 90000) {
+    say('err', 'STOP', 'Another copy of Fab Asset Claimer (this tab, another tab, or the other ' +
+        'edition) is already running. Wait until it finishes - or press its Stop button - and ' +
+        'run this script again. If you just refreshed the page, wait about one minute.');
+    return;
+  }
+  takeLock();
+  const lockTimer = setInterval(takeLock, 5000);
+  const releaseLock = () => {
+    clearInterval(lockTimer);
+    const o = lockOwner();
+    if (o && o.id === INSTANCE) lsDel(LOCK_KEY);
+  };
+  window.addEventListener('pagehide', releaseLock);
+
   const browserName = await detectBrowser();
   recoverOldReport();
   const session = {
     id: `S-${stamp(Date.now())}`, start: new Date().toISOString(), browser: browserName,
-    pageName: scopeLabel, pageUrl: location.href, rows: [], saved: false
+    pageName: scopeLabel, pageUrl: location.origin + location.pathname + location.search,
+    rows: [], saved: false
   };
   const persist = () => {
-    try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (e) { /* ignore */ }
+    try { lsSet(SESSION_KEY, JSON.stringify(session)); } catch (e) { /* ignore */ }
   };
   const addRow = (title, uid, status, note) => {
     session.rows.push({ dt: fmt(Date.now()), title, uid, status, note: note || '' });
@@ -478,6 +604,10 @@
   window.addEventListener('beforeunload', guard);     // asks before refresh / close
   makeBox();
 
+  window.fabForgetMemory = () => {                      // type  fabForgetMemory()  in the Console
+    lsDel(DONE_KEY); lsDel(FAIL_KEY);
+    say('ok', 'MEMORY', 'Memory cleared. Run the script again: every item will be checked with Fab.');
+  };
   let claimed = 0, ownedCount = 0, skipped = 0, failCount = 0, consecFails = 0, sinceRest = 0;
   let hadError = false;
   const startTime = Date.now();
@@ -485,8 +615,13 @@
   let endReason = '';
 
   say('info', 'START', `Fab Asset Claimer ${VERSION} | ${scopeLabel} | browser: ${browserName}`);
-  say('info', 'START', `Items this script handled before: ${done.size} | ` +
+  say('info', 'START', `Items remembered as handled: ${done.size} | ` +
       `claims allowed this session: ${CFG.MAX_PER_RUN}`);
+  say('info', 'MEMORY', 'Refused items from earlier runs are forgotten (they are retried). ' +
+      (CFG.RESUME_SAVED_POSITION ? 'Resuming from the saved page position.'
+        : 'The saved page position is ignored: the list is read from page 1.'));
+  say('info', 'SECURE', 'Requests go only to https://www.fab.com, nothing is sent anywhere ' +
+      'else, and no password or cookie is stored or shown.');
   console.log('%c GUIDE %c green = all good   %c YELLOW %c small issue, the script keeps going   ' +
               '%c RED %c serious problem, the script has stopped',
               LOOK.ok[0], '', LOOK.warn[0], '', LOOK.err[0], '');
@@ -494,6 +629,60 @@
       'Pauses of several seconds between items are intentional (they keep your account safe).');
   if (browserName.startsWith('Other')) {
     say('warn', 'WARN', 'Untested browser. Chrome, Brave and Firefox (desktop) are supported.');
+  }
+
+  // ----- result bookkeeping (shared by the main loop and the memory audit) -----
+  function noteClaimed(item, r) {
+    claimed++; sinceRest++; consecFails = 0;
+    done.add(item.uid); save(DONE_KEY, done);
+    addRow(item.title, item.uid, 'Claimed', r.note);
+    say('ok', 'OK', `#${claimed} Claimed: ${item.title}`);
+  }
+  function noteOwnedItem(item, r) {
+    ownedCount++; consecFails = 0;
+    if (r.flagged) ownedSeen.add(item.uid);              // a hint only: never remembered
+    else { done.add(item.uid); save(DONE_KEY, done); }   // Fab itself confirmed it
+    addRow(item.title, item.uid, 'Already owned', r.note);
+    say('info', 'OWNED', `Already in your library - skipped: ${item.title}`);
+  }
+  function noteFailed(item, r) {
+    failCount++; consecFails++;
+    failed.add(item.uid);                                // this session only
+    addRow(item.title, item.uid, 'Failed', r.why);
+    say('warn', 'FAIL', `${item.title} - ${r.why}. Skipping this item and continuing.`);
+    setBox('One item failed - continuing', 'warn');
+    if (r.sig && refusalSamples.length < 3 && !refusalSamples.includes(r.sig)) {
+      refusalSamples.push(r.sig);
+      say('info', 'INFO', `Sample of how Fab refused an item: ${r.why}`);
+    }
+  }
+
+  // Re-check a few remembered items with Fab, so a wrong memory can never hide new assets.
+  async function auditMemory(results) {
+    if (recheckAll || CFG.AUDIT_SAMPLE <= 0) return;
+    const cached = results.filter((r) => done.has(r.uid)).sort(() => Math.random() - 0.5);
+    const pick = cached.slice(0, CFG.AUDIT_SAMPLE);
+    if (!pick.length) return;
+    say('info', 'AUDIT', `Re-checking ${pick.length} remembered item(s) with Fab to make sure ` +
+        'the memory is correct...');
+    let wrong = 0;
+    const sigs = [];
+    for (const item of pick) {
+      if (window.stopClaim) return;
+      const r = await claim(item, null, { ignoreFlags: true });
+      if (r.ok && !r.owned) { wrong++; noteClaimed(item, r); }
+      else if (!r.ok && r.sig) sigs.push(r.sig);
+      await sleep(rand([1500, 3000]));
+    }
+    if (wrong > 0) {
+      recheckAll = true;
+      say('warn', 'MEMORY', `${wrong} of ${pick.length} remembered items were NOT in your library, ` +
+          'so the memory was wrong (they have just been added). This session checks every item ' +
+          'with Fab instead of trusting the memory.');
+    } else {
+      if (sigs.length >= 2 && sigs.every((x) => x === sigs[0])) ownedSig = sigs[0];
+      say('ok', 'AUDIT', 'The memory matches Fab - remembered items are skipped quickly.');
+    }
   }
 
   try {
@@ -510,7 +699,9 @@
     base.set('is_free', '1');   // never touch paid items
     const sig = [...base.entries()].map(([k, v]) => `${k}=${v}`).sort().join('&');
     const CURSOR_KEY = CURSOR_PREFIX + sig;
-    let cursor = localStorage.getItem(CURSOR_KEY) || null;
+    const savedCursor = lsGet(CURSOR_KEY) || null;
+    let cursor = CFG.RESUME_SAVED_POSITION ? savedCursor : null;
+    if (!CFG.RESUME_SAVED_POSITION && savedCursor) lsDel(CURSOR_KEY);
     say('info', 'INFO', `Search built from ${source}: ?${base.toString()}`);
     if (cursor) say('info', 'INFO', 'Resuming from the page position saved last time.');
 
@@ -526,15 +717,22 @@
           say('warn', 'WARN', 'The saved page position was rejected by Fab. ' +
               'Starting again from page 1 (items already claimed are skipped).');
           cursor = null;
-          localStorage.removeItem(CURSOR_KEY);
+          lsDel(CURSOR_KEY);
           continue;
         }
         throw new Fatal(`Fab did not return the item list (HTTP ${sRes.status}). ` +
                         'Refresh the page, check you are logged in, and try again later.');
       }
       const page = await sRes.json();
-      const results = page.results || [];
+      const rawResults = Array.isArray(page.results) ? page.results : [];
+      const results = rawResults.filter((r) => r && okUid(r.uid))
+        .map((r) => ({ ...r, title: cleanText(r.title, 120) || r.uid }));
+      if (results.length < rawResults.length) {
+        say('warn', 'WARN', `Ignored ${rawResults.length - results.length} item(s) with an ` +
+            'unexpected ID format.');
+      }
       say('info', 'PAGE', `Loaded ${results.length} items.`);
+      let acted = false;                                // did this page need any claim request?
       if (!results.length) {
         endReason = 'No more items in this list';
         say('ok', 'DONE', 'No more items in this list - nothing left to claim here.');
@@ -556,13 +754,16 @@
         await sleepShow(CFG.START_DELAY, (left) =>
           `Preview check - starting in ${Math.ceil(left / 1000)} s`);
         if (window.stopClaim) break;
+        await auditMemory(results);
+        if (window.stopClaim) break;
       }
 
       const states = await fetchStates(results.map((r) => r.uid));
 
       for (const item of results) {
         if (window.stopClaim) break outer;
-        if (done.has(item.uid) || failed.has(item.uid)) { skipped++; continue; }
+        if ((!recheckAll && done.has(item.uid)) || failed.has(item.uid) ||
+            ownedSeen.has(item.uid)) { skipped++; continue; }
 
         if (claimed >= CFG.MAX_PER_RUN) {
           endReason = `Session cap of ${CFG.MAX_PER_RUN} claims reached`;
@@ -573,29 +774,17 @@
 
         say('info', 'WORK', `Claiming: ${item.title}`);
         setBox(`Working on: ${String(item.title).slice(0, 45)}`);
+        acted = true;
         const r = await claim(item, states ? states.get(item.uid) : null);
         if (r.ok && r.owned) {
-          ownedCount++; consecFails = 0;
-          done.add(item.uid);
-          save(DONE_KEY, done);
-          addRow(item.title, item.uid, 'Already owned', r.note);
-          say('info', 'OWNED', `Already in your library - skipped: ${item.title}`);
+          noteOwnedItem(item, r);
           if (!r.noRequest) await sleep(rand([2000, 4000]));
           continue;
         }
         if (r.ok) {
-          claimed++; sinceRest++; consecFails = 0;
-          done.add(item.uid);
-          save(DONE_KEY, done);
-          addRow(item.title, item.uid, 'Claimed', r.note);
-          say('ok', 'OK', `#${claimed} Claimed: ${item.title}`);
+          noteClaimed(item, r);
         } else {
-          failCount++; consecFails++;
-          failed.add(item.uid);
-          save(FAIL_KEY, failed);
-          addRow(item.title, item.uid, 'Failed', r.why);
-          say('warn', 'FAIL', `${item.title} - ${r.why}. Skipping this item and continuing.`);
-          setBox('One item failed - continuing', 'warn');
+          noteFailed(item, r);
           if (consecFails >= CFG.MAX_CONSEC_FAILS) {
             throw new Fatal(`${CFG.MAX_CONSEC_FAILS} items failed in a row. ` +
                             'Stopping to be safe - see Troubleshooting in the PDF.');
@@ -615,16 +804,17 @@
         }
       }
 
-      const next = page.cursors && page.cursors.next;
+      const next = (page.cursors && typeof page.cursors.next === 'string' &&
+                    page.cursors.next.length <= 2000) ? page.cursors.next : null;
       if (!next || next === cursor) {
         endReason = 'Reached the last page of this list';
         say('ok', 'DONE', 'Reached the last page of this list.');
-        localStorage.removeItem(CURSOR_KEY);
+        lsDel(CURSOR_KEY);
         break;
       }
       cursor = next;
-      localStorage.setItem(CURSOR_KEY, cursor);
-      const gap = rand(CFG.PAGE_DELAY);
+      lsSet(CURSOR_KEY, cursor);
+      const gap = acted ? rand(CFG.PAGE_DELAY) : rand([1000, 2000]);   // idle pages go fast
       say('info', 'PAGE', `Next page of items in ${secs(gap)} s...`);
       await sleepShow(gap, (left) => `Loading the next page in ${Math.ceil(left / 1000)} s`);
     }
@@ -643,6 +833,7 @@
 
   // ---------- wrap up: save the session report ----------
   window.removeEventListener('beforeunload', guard);
+  releaseLock();
   session.endedAt = new Date().toISOString();
   session.endReason = endReason || 'Finished';
   session.saved = downloadReport(session);
@@ -659,5 +850,11 @@
     : /last page|No more/i.test(endReason)
       ? 'This list is finished. Open another supported page to continue.'
     : 'Run the script again any time - it resumes where it stopped.';
+  if (claimed === 0 && !hadError && (skipped > 0 || ownedCount > 0)) {
+    say('warn', 'WHY', `Nothing new was claimed: ${skipped} item(s) were already remembered as ` +
+        `handled, ${ownedCount} were already in your library, ${failCount} were refused.`);
+    say('info', 'WHY', 'If the page (after a refresh) still shows items WITHOUT "Saved in My ' +
+        'Library", type  fabForgetMemory()  in the Console, then run the script again.');
+  }
   say('info', 'NEXT', next);
 })();

@@ -1,0 +1,19 @@
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editors
+.vscode/
+.idea/
+
+# Misc
+node_modules/
+*.log
+*.tmp
+
+# Session reports and secrets must never be committed
+*.csv
+.env
+*.pem
+*.key

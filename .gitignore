@@ -11,3 +11,9 @@ $RECYCLE.BIN/
 node_modules/
 *.log
 *.tmp
+
+# Session reports and secrets must never be committed
+*.csv
+.env
+*.pem
+*.key

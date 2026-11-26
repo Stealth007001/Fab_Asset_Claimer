@@ -1,5 +1,5 @@
 /* =========================================================================
- * Fab Asset Claimer BLAZE  V1.00
+ * Fab Asset Claimer BLAZE  V1.02
  * Creator : Shailesh R. Narnaware
  * Purpose : The FAST edition of Fab Asset Claimer. Claims several free assets
  *           at once with no fixed waiting time, and skips everything you
@@ -15,13 +15,13 @@
  *           Fab's limits. Use the normal edition for long unattended runs.
  * ========================================================================= */
 (async () => {
-  const VERSION = 'V1.00';
+  const VERSION = 'V1.02';
 
   // ---------------- SETTINGS (times in milliseconds) ----------------
   const PRESET = 'BLAZE';                      // 'FAST' (gentler) or 'BLAZE' (full speed)
   const PRESETS = {
-    FAST: { CONCURRENCY: 2, MIN_GAP: 400 },    // 2 claims at once, 1 request per 0.4 s
-    BLAZE: { CONCURRENCY: 4, MIN_GAP: 150 }    // 4 claims at once, 1 request per 0.15 s
+    FAST: { CONCURRENCY: 2, MIN_GAP: 700 },    // up to 2 claims at once, 1 request per 0.7 s
+    BLAZE: { CONCURRENCY: 3, MIN_GAP: 300 }    // up to 3 claims at once, 1 request per 0.3 s
   };
   const CFG = {
     ...PRESETS[PRESET],
@@ -30,12 +30,22 @@
     START_DELAY: 5000,              // abort window after the preview check (0 = none)
     BACKOFF_START: 60000,           // first cool-down after "too many requests" (1 min)
     BACKOFF_MAX: 1800000,           // longest cool-down (30 min)
-    MAX_429_EVENTS: 3,              // stop if Fab pushes back this many times ...
+    MAX_429_EVENTS: 3,              // after this many pushbacks ... switch to PATIENT mode
     WINDOW_MS: 180000,              // ... within this time (3 min)
-    RAMP_UP_AFTER: 45000,           // speed up one step after this long without pushback
+    MAX_PATIENT_EVENTS: 4,          // PATIENT mode: stop after this many pushbacks ...
+    PATIENT_WINDOW_MS: 1800000,     // ... within this time (30 min)
+    PATIENT_CLAIM_DELAY: [6000, 12000],  // PATIENT mode: pause between claims (like Normal)
+    RAMP_UP_AFTER: 20000,           // speed up one step after this long without pushback
+    START_GAP: 700,                 // soft start: begin with 1 claim at this request gap
+    LONG_RETRY_AFTER_MS: 300000,    // Fab asks for a break this long (5 min) -> PATIENT mode
     MAX_CONSEC_FAILS: 8,            // stop after this many real failures in a row
     MAX_CONSEC_SKIPS: 40,           // stop after this many "not claimable" items in a row
-    STATE_CHUNK: 6                  // items per "already owned?" check request
+    STATE_CHUNK: 6,                 // items per "already owned?" check request
+    AUDIT_SAMPLE: 3,                // remembered items re-checked at the start (0 = off)
+    RECHECK_ALL: false,             // true = ignore the memory, let Fab decide for every item
+    RESUME_SAVED_POSITION: false,   // true = continue from the page position saved last time
+    NET_RETRIES: 3,                 // tries again after a network problem (internet hiccup)
+    REQUEST_TIMEOUT: 30000          // give up on a single request after this long (30 s)
   };
   // ------------------------------------------------------------------
 
@@ -55,6 +65,79 @@
     else console.log(...args);
   }
 
+  // ---------- security helpers ----------
+  const ORIGIN = 'https://www.fab.com';
+  const UID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;     // item IDs are UUIDs
+  const OFFER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+  const okUid = (u) => typeof u === 'string' && UID_RE.test(u);
+  // strips control characters and "right-to-left override" tricks, limits the length
+  const cleanText = (v, max = 200) => String(v === undefined || v === null ? '' : v)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
+    .trim().slice(0, max);
+  const safeDecode = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
+  // browser storage that can never crash the script (falls back to memory)
+  const mem = new Map();
+  const lsGet = (k) => {
+    try { return localStorage.getItem(k); } catch (e) { return mem.has(k) ? mem.get(k) : null; }
+  };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { mem.set(k, v); } };
+  const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) { mem.delete(k); } };
+  const validSession = (o) => !!o && typeof o === 'object' && typeof o.id === 'string' &&
+    typeof o.start === 'string' && !Number.isNaN(new Date(o.start).getTime()) &&
+    Array.isArray(o.rows) && o.rows.length <= 50000 &&
+    o.rows.every((r) => r && typeof r === 'object' && typeof r.uid === 'string');
+  function cleanParams(src) {                     // only plain, short search parameters
+    const p = new URLSearchParams();
+    for (const [k, v] of src) {
+      if (/^[a-z][a-z0-9_]{0,31}$/i.test(k) && v.length <= 200 && !/[\u0000-\u001F]/.test(v)) {
+        p.append(k, v);
+      }
+    }
+    return p;
+  }
+  // every request must stay on https://www.fab.com/i/... (and may not hang forever)
+  async function safeFetch(url, opts) {
+    let u;
+    try { u = new URL(url); }
+    catch (e) { throw new Fatal('Blocked a request with an invalid address.'); }
+    if (u.origin !== ORIGIN || !u.pathname.startsWith('/i/')) {
+      throw new Fatal(`Blocked a request to an unexpected address (${u.origin}${u.pathname}).`);
+    }
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), CFG.REQUEST_TIMEOUT) : null;
+    try { return await fetch(u.href, ctl ? { ...opts, signal: ctl.signal } : opts); }
+    finally { if (timer) clearTimeout(timer); }
+  }
+  // retries a request after an internet problem (timeouts, dropped connection)
+  async function netFetch(url, opts) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await safeFetch(url, opts); }
+      catch (e) {
+        if (e instanceof Fatal) throw e;
+        const why = e && e.name === 'AbortError' ? 'request timed out' : cleanText(e && e.message, 60);
+        if (attempt >= CFG.NET_RETRIES) {
+          throw new Fatal(`Network problem: fab.com could not be reached after ${attempt + 1} ` +
+            `tries (${why}). Check your internet connection (a big download running at the ` +
+            'same time can cause this), then run the script again.');
+        }
+        const wait = [2000, 6000, 15000][attempt] || 15000;
+        say('warn', 'NET', `Connection problem (${why}). Retrying in ${Math.round(wait / 1000)} s ` +
+            `(${attempt + 1}/${CFG.NET_RETRIES})...`);
+        await new Promise((r) => setTimeout(r, wait));
+        if (window.stopClaim) throw new Fatal('Stopped by user');
+      }
+    }
+  }
+  // "Retry-After" from Fab, in milliseconds (seconds or a date), capped at 1 hour
+  const retryAfterMs = (res) => {
+    const h = res.headers.get('retry-after');
+    if (!h) return 0;
+    const n = Number(h);
+    if (!Number.isNaN(n)) return Math.min(Math.max(n, 0), 3600) * 1000;
+    const d = Date.parse(h);
+    return Number.isNaN(d) ? 0 : Math.min(Math.max(d - Date.now(), 0), 3600000);
+  };
+
   if (location.hostname !== 'www.fab.com') {
     say('err', 'STOP', 'Open a https://www.fab.com/... page (with www) first, then run the script.');
     return;
@@ -70,10 +153,18 @@
     'browser window, (2) click "Add to My Library" by hand on one free item and accept any ' +
     'terms window, (3) run the script again. If it repeats, wait a few hours first.';
 
-  const load = (k) => new Set(JSON.parse(localStorage.getItem(k) || '[]'));
-  const save = (k, s) => localStorage.setItem(k, JSON.stringify([...s]));
-  const done = load(DONE_KEY);
-  const failed = load(FAIL_KEY);
+  const load = (k) => {
+    try {
+      const a = JSON.parse(lsGet(k) || '[]');
+      return new Set(Array.isArray(a) ? a.filter(okUid).slice(0, 200000) : []);
+    } catch (e) { return new Set(); }
+  };
+  const save = (k, s) => lsSet(k, JSON.stringify([...s]));
+  const done = load(DONE_KEY);        // items this script CLAIMED, or Fab confirmed as owned
+  const failed = new Set();           // refused items: this session only, retried next run
+  lsDel(FAIL_KEY);                    // older versions remembered refusals forever - forget them
+  const ownedSeen = new Set();        // items Fab's data calls owned (not remembered between runs)
+  let recheckAll = CFG.RECHECK_ALL;
 
   window.stopClaim = false;   // type  stopClaim = true  in the Console to stop
 
@@ -114,8 +205,8 @@
   const pageParams = new URLSearchParams(location.search);
   const sellerM = location.pathname.match(/\/sellers\/([^/?#]+)/);
   const catM = location.pathname.match(/\/category\/([^/?#]+)/);
-  const sellerName = sellerM ? decodeURIComponent(sellerM[1].replace(/\+/g, ' ')) : null;
-  const catSlug = catM ? decodeURIComponent(catM[1]) : null;
+  const sellerName = sellerM ? safeDecode(sellerM[1].replace(/\+/g, ' ')) : null;
+  const catSlug = catM ? safeDecode(catM[1]) : null;
   const scopeLabel = sellerName ? `seller "${sellerName}"`
                    : catSlug ? `category "${catSlug}"` : 'this page';
 
@@ -132,7 +223,12 @@
   }
 
   // ---------- CSV session report ----------
-  const q = (v) => `"${String(v === undefined || v === null ? '' : v).replace(/"/g, '""')}"`;
+  const FORMULA_START = /^[=+\-@\t\r]/;     // spreadsheet formulas (CSV injection)
+  const q = (v) => {
+    let t = cleanText(v === undefined || v === null ? '' : v, 500);
+    if (FORMULA_START.test(t)) t = `'${t}`;
+    return `"${t.replace(/"/g, '""')}"`;
+  };
   const line = (arr) => arr.map(q).join(',');
 
   function buildCsv(s) {
@@ -189,10 +285,10 @@
 
   function recoverOldReport() {
     try {
-      const raw = localStorage.getItem(SESSION_KEY);
+      const raw = lsGet(SESSION_KEY);
       if (!raw) return;
       const old = JSON.parse(raw);
-      if (old && !old.saved && old.rows && old.rows.length) {
+      if (validSession(old) && !old.saved && old.rows.length) {
         say('info', 'RECOVER', 'The previous session was interrupted - saving its report now.');
         downloadReport(old, '_RECOVERED');
       }
@@ -254,8 +350,14 @@
   };
 
   // ---------- speed engine: spacing, cool-downs, automatic slow-down ----------
-  const speed = { conc: CFG.CONCURRENCY, gap: CFG.MIN_GAP };
-  let nextSlot = 0, pauseUntil = 0, backoff = CFG.BACKOFF_START, last429 = 0, lastSlow = 0;
+  // soft start: begin with ONE claim and speed up step by step, up to a ceiling that is
+  // lowered whenever Fab pushes back (so Blaze learns the speed Fab accepts)
+  const speed = { conc: 1, gap: Math.max(CFG.MIN_GAP, CFG.START_GAP) };
+  const ceil = { conc: CFG.CONCURRENCY, gap: CFG.MIN_GAP };
+  let mode = 'blaze';                          // 'blaze' (fast) or 'patient' (one at a time)
+  let parallelPaused = false;                  // Fab refused parallel claims
+  const patientHits = [];
+  let nextSlot = 0, pauseUntil = 0, backoff = CFG.BACKOFF_START, last429 = 0, lastSlow = Date.now();
   const events429 = [];
 
   async function gate() {                       // keeps requests at least `gap` ms apart
@@ -274,14 +376,23 @@
     speed.gap = Math.min(2000, speed.gap * 2);
     lastSlow = Date.now();
   }
+  function goPatient(reason = 'Fab keeps limiting fast claiming') {
+    mode = 'patient';
+    speed.conc = 1;
+    speed.gap = Math.max(speed.gap, 1500);
+    lastSlow = Date.now();
+    say('warn', 'MODE', `${reason}. Switching to PATIENT mode: one item every 6-12 seconds, ` +
+        'like the normal edition, so the job still gets done. Nothing to do.');
+  }
   function maybeSpeedUp() {
     const now = Date.now();
+    if (mode === 'patient' || parallelPaused) return;
     if (now < pauseUntil || now - lastSlow < CFG.RAMP_UP_AFTER) return;
-    if (speed.conc < CFG.CONCURRENCY || speed.gap > CFG.MIN_GAP) {
-      speed.conc = Math.min(CFG.CONCURRENCY, speed.conc + 1);
-      speed.gap = Math.max(CFG.MIN_GAP, Math.round(speed.gap * 0.7));
+    if (speed.conc < ceil.conc || speed.gap > ceil.gap) {
+      speed.conc = Math.min(ceil.conc, speed.conc + 1);
+      speed.gap = Math.max(ceil.gap, Math.round(speed.gap * 0.75));
       lastSlow = now;
-      say('info', 'SPEED', `No pushback from Fab for a while - speeding up ` +
+      say('info', 'SPEED', `Fab is calm - speeding up ` +
           `(${speed.conc} at once, ${speed.gap} ms between requests).`);
     }
   }
@@ -292,7 +403,7 @@
       await waitPause();
       await gate();
       if (window.stopClaim) throw new Fatal('Stopped by user');
-      const res = await fetch(url, {
+      const res = await netFetch(url, {
         credentials: 'include',
         ...opts,
         headers: {
@@ -309,22 +420,36 @@
         if (now >= pauseUntil) {                      // a new pushback event (not a late echo)
           events429.push(now);
           while (events429.length && now - events429[0] > CFG.WINDOW_MS) events429.shift();
-          if (events429.length >= CFG.MAX_429_EVENTS) {
-            throw new Fatal(`Fab pushed back ${events429.length} times within ` +
-              `${mins(CFG.WINDOW_MS)} minutes. Stopping to protect your account and IP. ` +
-              'Wait several hours (or until tomorrow), then use the normal edition or the ' +
-              'FAST preset.');
+          const ra = retryAfterMs(res);
+          // learn Fab's limit: never climb back to the speed that caused this pushback
+          ceil.conc = Math.max(1, Math.min(ceil.conc, speed.conc - 1));
+          ceil.gap = Math.max(ceil.gap, Math.round(speed.gap * 1.3));
+          if (mode === 'patient') {
+            patientHits.push(now);
+            while (patientHits.length && now - patientHits[0] > CFG.PATIENT_WINDOW_MS) {
+              patientHits.shift();
+            }
+            if (patientHits.length >= CFG.MAX_PATIENT_EVENTS) {
+              throw new Fatal(`Fab pushed back ${patientHits.length} times within ` +
+                `${mins(CFG.PATIENT_WINDOW_MS)} minutes even at patient speed. Stopping to ` +
+                'protect your account and IP. Wait several hours (or until tomorrow) before ' +
+                'running again.');
+            }
+          } else if (ra >= CFG.LONG_RETRY_AFTER_MS) {
+            goPatient(`Fab asked for a ${mins(ra)}-minute break`);
+          } else if (events429.length >= CFG.MAX_429_EVENTS) {
+            goPatient();
           }
           backoff = now - last429 > 120000 ? CFG.BACKOFF_START
                                            : Math.min(backoff * 2, CFG.BACKOFF_MAX);
           last429 = now;
-          const ra = Number(res.headers.get('retry-after')) * 1000 || 0;
           const wait = Math.max(ra, backoff) * (1 + Math.random() * 0.2);
           pauseUntil = now + wait;
           slowDown();
-          say('warn', 'WAIT', `Fab says "too many requests" (${events429.length}/` +
-              `${CFG.MAX_429_EVENTS}). Slowing down to ${speed.conc} at once and cooling down ` +
-              `for ${mins(wait)} min, then continuing automatically. Nothing to do.`);
+          say('warn', 'WAIT', `Fab says "too many requests". Slowing down to ${speed.conc} at ` +
+              `once and cooling down for ${mins(wait)} min, then continuing automatically. ` +
+              'Nothing to do.' + (wait >= 300000 ? ' Fab asked for a long break: please do not ' +
+              'scroll, click or run big downloads in the meantime.' : ''));
         }
         continue;                                      // retry after the pause
       }
@@ -336,7 +461,7 @@
   // ---------- login check ----------
   async function verifyLogin(sampleUid) {
     try {
-      const r = await fetch(`${STATES_URL}?listing_ids=${sampleUid}`, {
+      const r = await safeFetch(`${STATES_URL}?listing_ids=${sampleUid}`, {
         credentials: 'include',
         headers: { accept: 'application/json, text/plain, */*', 'x-csrftoken': csrf() }
       });
@@ -361,11 +486,10 @@
     for (let i = names.length - 1; i >= 0; i--) {
       let u;
       try { u = new URL(names[i]); } catch (e) { continue; }
-      if (u.searchParams.get('is_free') !== '1') continue;
       if (sellerName && !hasValue(u.searchParams, sellerName)) continue;
       if (catSlug && !hasValue(u.searchParams, catSlug)) continue;
       u.searchParams.delete('cursor');
-      return u.searchParams;
+      return cleanParams(u.searchParams);
     }
     return null;
   }
@@ -373,7 +497,7 @@
     const p = new URLSearchParams();
     if (sellerName) { p.set('seller', sellerName); p.set('sort_by', 'listingTypeWeight'); }
     if (catSlug) p.set('listing_types', catSlug);
-    for (const [k, v] of pageParams) {
+    for (const [k, v] of cleanParams(pageParams)) {
       if (k === 'lang' || k === 'cursor' || k.startsWith('utm_')) continue;
       p.set(k, v);
     }
@@ -459,9 +583,14 @@
   const looksFree = (l) => [l.priceInfo && l.priceInfo.price, l.price].some(isZero) ? 1 : 0;
   const isClientErr = (st) => st >= 400 && st < 500 && st !== 401 && st !== 403 && st !== 429;
 
-  async function claim(item, state) {
-    const f0 = ownedFlag(state) || ownedFlag(item);
-    if (f0) { noteOwned(f0); return { owned: true, note: `flag ${f0}` }; }
+  const refusalSamples = [];                       // first different refusals, for diagnosis
+  let ownedSig = null;                             // learned "you already own it" reply
+  const sigOf = (status, txt) =>
+    `${status}|${String(txt).slice(0, 80).replace(/[0-9a-f-]{8,}|\d+/gi, '#')}`;
+
+  async function claim(item, state, opts = {}) {
+    const f0 = opts.ignoreFlags ? null : (ownedFlag(state) || ownedFlag(item));
+    if (f0) { noteOwned(f0); return { owned: true, flagged: true, note: `flag ${f0}` }; }
 
     const dRes = await call(item.uid);                  // 1) details -> real offerId
     if (!dRes.ok) {
@@ -475,42 +604,72 @@
       say('info', 'INFO', 'Ownership-like fields in detail data: ' +
           (ownershipFields(detail).join(' | ').slice(0, 300) || '(none)'));
     }
-    const f2 = ownedFlag(detail);
-    if (f2) { noteOwned(f2); return { owned: true, note: `flag ${f2}` }; }
+    const f2 = opts.ignoreFlags ? null : ownedFlag(detail);
+    if (f2) { noteOwned(f2); return { owned: true, flagged: true, note: `flag ${f2}` }; }
 
-    const licenses = detail.licenses || [];
+    const licenses = Array.isArray(detail.licenses) ? detail.licenses : [];
     if (!licenses.length) return { skip: true, why: 'Fab lists no licence for this item' };
     const ordered = [...licenses].sort((a, b) =>
       (looksFree(b) - looksFree(a)) ||
       ((b.slug === 'professional') - (a.slug === 'professional'))).slice(0, 3);
 
-    let lastWhy = '', lastStatus = 0;
+    let lastWhy = '', lastStatus = 0, lastSig = '';
     for (const lic of ordered) {                        // 2) add to library
-      if (!lic.offerId) continue;
+      if (!lic.offerId || !OFFER_RE.test(String(lic.offerId))) continue;
       const fd = new FormData();
       fd.append('offer_id', lic.offerId);
       const cRes = await call(`${item.uid}/add-to-library`, { method: 'POST', body: fd });
-      if (cRes.ok) return { ok: true, note: `license ${lic.slug || '?'}` };
+      if (cRes.ok) return { ok: true, note: `license ${cleanText(lic.slug, 30) || '?'}` };
       const txt = await cRes.text();
       lastStatus = cRes.status;
-      lastWhy = `Fab refused (HTTP ${cRes.status}) ${txt.slice(0, 120)}`;
-      if (/already|owned|exist/i.test(txt) || cRes.status === 409) {
+      lastSig = sigOf(cRes.status, txt);
+      lastWhy = `Fab refused (HTTP ${cRes.status}) ${cleanText(txt, 120)}`;
+      if (/already|owned|exist/i.test(txt) || cRes.status === 409 || lastSig === ownedSig) {
         return { owned: true, note: 'server said already owned' };
       }
     }
     if (!lastStatus) return { skip: true, why: 'no usable offer for this item' };
-    return isClientErr(lastStatus) ? { skip: true, why: lastWhy } : { fail: true, why: lastWhy };
+    return isClientErr(lastStatus)
+      ? { skip: true, why: lastWhy, sig: lastSig, claimRefused: true }
+      : { fail: true, why: lastWhy, sig: lastSig };
   }
 
   // ---------- main ----------
+  // Only one copy may run at a time (this tab, another tab, or the other edition).
+  const INSTANCE = Math.random().toString(36).slice(2);
+  const LOCK_KEY = 'srn_fab_lock';
+  const lockOwner = () => {
+    try {
+      const v = JSON.parse(lsGet(LOCK_KEY) || 'null');
+      return v && typeof v.t === 'number' ? v : null;
+    } catch (e) { return null; }
+  };
+  const takeLock = () => lsSet(LOCK_KEY, JSON.stringify({ id: INSTANCE, t: Date.now() }));
+  const other = lockOwner();
+  if (other && other.id !== INSTANCE && Date.now() - other.t < 90000) {
+    say('err', 'STOP', 'Another copy of Fab Asset Claimer (this tab, another tab, or the other ' +
+        'edition) is already running. Wait until it finishes - or press its Stop button - and ' +
+        'run this script again. If you just refreshed the page, wait about one minute.');
+    return;
+  }
+  takeLock();
+  const lockTimer = setInterval(takeLock, 5000);
+  const releaseLock = () => {
+    clearInterval(lockTimer);
+    const o = lockOwner();
+    if (o && o.id === INSTANCE) lsDel(LOCK_KEY);
+  };
+  window.addEventListener('pagehide', releaseLock);
+
   const browserName = await detectBrowser();
   recoverOldReport();
   const session = {
     id: `S-${stamp(Date.now())}`, start: new Date().toISOString(), browser: browserName,
-    pageName: scopeLabel, pageUrl: location.href, rows: [], saved: false
+    pageName: scopeLabel, pageUrl: location.origin + location.pathname + location.search,
+    rows: [], saved: false
   };
   const persist = () => {
-    try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (e) { /* ignore */ }
+    try { lsSet(SESSION_KEY, JSON.stringify(session)); } catch (e) { /* ignore */ }
   };
   const addRow = (title, uid, status, note) => {
     session.rows.push({ dt: fmt(Date.now()), title, uid, status, note: note || '' });
@@ -524,6 +683,10 @@
   window.addEventListener('beforeunload', guard);     // asks before refresh / close
   makeBox();
 
+  window.fabForgetMemory = () => {                      // type  fabForgetMemory()  in the Console
+    lsDel(DONE_KEY); lsDel(FAIL_KEY);
+    say('ok', 'MEMORY', 'Memory cleared. Run the script again: every item will be checked with Fab.');
+  };
   let claimed = 0, ownedCount = 0, skippedCache = 0, skippedOdd = 0, failCount = 0;
   let consecFails = 0, consecSkips = 0, active = 0, capReached = false, fatal = null;
   let hadError = false, runStart = 0, phase = 'start', endReason = '';
@@ -535,8 +698,14 @@
     (runStart && claimed ? Math.round(claimed / ((Date.now() - runStart) / 60000)) : 0);
 
   say('info', 'START', `Fab Asset Claimer BLAZE ${VERSION} | ${scopeLabel} | browser: ${browserName}`);
-  say('info', 'START', `Speed preset: ${PRESET} (${speed.conc} at once, ${speed.gap} ms between ` +
-      `requests) | items handled before: ${done.size} | claims allowed: ${CFG.MAX_PER_RUN}`);
+  say('info', 'START', `Speed preset: ${PRESET} (soft start, then up to ${CFG.CONCURRENCY} at once ` +
+      `and ${CFG.MIN_GAP} ms between requests) | items remembered as handled: ${done.size} | ` +
+      `claims allowed: ${CFG.MAX_PER_RUN}`);
+  say('info', 'MEMORY', 'Refused items from earlier runs are forgotten (they are retried). ' +
+      (CFG.RESUME_SAVED_POSITION ? 'Resuming from the saved page position.'
+        : 'The saved page position is ignored: the list is read from page 1.'));
+  say('info', 'SECURE', 'Requests go only to https://www.fab.com, nothing is sent anywhere ' +
+      'else, and no password or cookie is stored or shown.');
   console.log('%c GUIDE %c green = all good   %c YELLOW %c small issue, the script keeps going   ' +
               '%c RED %c serious problem, the script has stopped',
               LOOK.ok[0], '', LOOK.warn[0], '', LOOK.err[0], '');
@@ -552,46 +721,117 @@
     if (now < pauseUntil) {
       setBox(`Fab asked to slow down - cooling down, ${clock(pauseUntil - now)} left`, 'warn');
     } else if (phase === 'run') {
-      setBox(`BLAZING: ${perMin()} claims/min | ${active} at once (max ${speed.conc})`);
+      setBox(mode === 'patient'
+        ? `PATIENT mode: ${perMin()} claims/min (one at a time)`
+        : `BLAZING: ${perMin()} claims/min | ${active} at once (max ${speed.conc})`);
     }
   }, 1000);
 
+  const retryLater = [];
+  let strikes = 0, okStreak = 0;
+
+  function noteClaimed(item, r) {
+    claimed++; consecFails = 0; consecSkips = 0; okStreak++;
+    done.add(item.uid); save(DONE_KEY, done);
+    addRow(item.title, item.uid, 'Claimed', r.note);
+    say('ok', 'OK', `#${claimed} Claimed: ${item.title}`);
+    if (claimed % 25 === 0) {
+      say('info', 'SPEED', `${claimed} claimed so far - ${perMin()} claims/min, ` +
+          `${speed.conc} at once, ${speed.gap} ms between requests.`);
+    }
+    if (parallelPaused && strikes < 2 && mode === 'blaze' && okStreak >= 15) {
+      parallelPaused = false;                           // one clean streak: try parallel again
+      speed.conc = Math.min(ceil.conc, 2);
+      say('info', 'SPEED', 'Claims work one at a time - trying a few at once again.');
+    }
+    if (claimed >= CFG.MAX_PER_RUN) capReached = true;
+  }
+  function noteOwnedItem(item, r) {
+    ownedCount++; consecFails = 0; consecSkips = 0;
+    if (r.flagged) ownedSeen.add(item.uid);              // a hint only: never remembered
+    else { done.add(item.uid); save(DONE_KEY, done); }   // Fab itself confirmed it
+    addRow(item.title, item.uid, 'Already owned', r.note);
+    say('info', 'OWNED', `Already in your library - skipped: ${item.title}`);
+  }
+  function sampleRefusal(r) {
+    if (r.sig && refusalSamples.length < 3 && !refusalSamples.includes(r.sig)) {
+      refusalSamples.push(r.sig);
+      say('info', 'INFO', `Sample of how Fab refused an item: ${r.why}`);
+    }
+  }
+  function noteSkipped(item, r) {
+    skippedOdd++; consecSkips++; consecFails = 0; okStreak = 0;
+    failed.add(item.uid);                                // this session only
+    addRow(item.title, item.uid, 'Skipped', r.why);
+    say('warn', 'SKIP', `${item.title} - ${r.why}. Probably owned already or not claimable; ` +
+        'skipping it (it is retried next run).');
+    sampleRefusal(r);
+    const limit = recheckAll ? CFG.MAX_CONSEC_SKIPS * 10 : CFG.MAX_CONSEC_SKIPS;
+    if (consecSkips >= limit) {
+      throw new Fatal(`${limit} items in a row could not be claimed. ` +
+        'Something is wrong (login, terms or a Fab change). See Troubleshooting in the PDF.');
+    }
+  }
+  function noteFailed(item, r) {
+    failCount++; consecFails++; okStreak = 0;
+    failed.add(item.uid);                                // this session only
+    addRow(item.title, item.uid, 'Failed', r.why);
+    say('warn', 'FAIL', `${item.title} - ${r.why}. Skipping this item and continuing.`);
+    sampleRefusal(r);
+    if (consecFails >= CFG.MAX_CONSEC_FAILS) {
+      throw new Fatal(`${CFG.MAX_CONSEC_FAILS} items failed in a row. ` +
+                      'Stopping to be safe - see Troubleshooting in the PDF.');
+    }
+  }
+
   async function handle(item, state) {
     const r = await claim(item, state);
-    if (r.owned) {
-      ownedCount++; consecFails = 0; consecSkips = 0;
-      done.add(item.uid); save(DONE_KEY, done);
-      addRow(item.title, item.uid, 'Already owned', r.note);
-      say('info', 'OWNED', `Already in your library - skipped: ${item.title}`);
-    } else if (r.ok) {
-      claimed++; consecFails = 0; consecSkips = 0;
-      done.add(item.uid); save(DONE_KEY, done);
-      addRow(item.title, item.uid, 'Claimed', r.note);
-      say('ok', 'OK', `#${claimed} Claimed: ${item.title}`);
-      if (claimed % 25 === 0) {
-        say('info', 'SPEED', `${claimed} claimed so far - ${perMin()} claims/min, ` +
-            `${speed.conc} at once, ${speed.gap} ms between requests.`);
+    if (r.owned) { noteOwnedItem(item, r); return; }
+    if (r.ok) { noteClaimed(item, r); return; }
+    if (r.skip) {
+      // Refused while several claims ran at once? Retry this item one at a time.
+      if (r.claimRefused && !item.__retried && mode === 'blaze' && active > 1) {
+        item.__retried = true;
+        retryLater.push(item);
+        okStreak = 0;
+        if (!parallelPaused) {
+          strikes++; parallelPaused = true; speed.conc = 1; lastSlow = Date.now();
+          say('warn', 'PARALLEL', 'Fab refused a claim while several were running at once. ' +
+              'Switching to ONE claim at a time and retrying the refused items' +
+              (strikes >= 2 ? ' (parallel claiming stays off this session).' : '.'));
+        }
+        return;
       }
-      if (claimed >= CFG.MAX_PER_RUN) capReached = true;
-    } else if (r.skip) {
-      skippedOdd++; consecSkips++; consecFails = 0;
-      failed.add(item.uid); save(FAIL_KEY, failed);
-      addRow(item.title, item.uid, 'Skipped', r.why);
-      say('warn', 'SKIP', `${item.title} - ${r.why}. Probably owned already or not claimable; ` +
-          'skipping it.');
-      if (consecSkips >= CFG.MAX_CONSEC_SKIPS) {
-        throw new Fatal(`${CFG.MAX_CONSEC_SKIPS} items in a row could not be claimed. ` +
-          'Something is wrong (login, terms or a Fab change). See Troubleshooting in the PDF.');
-      }
+      noteSkipped(item, r);
+      return;
+    }
+    noteFailed(item, r);
+  }
+
+  // Re-check a few remembered items with Fab, so a wrong memory can never hide new assets.
+  async function auditMemory(results) {
+    if (recheckAll || CFG.AUDIT_SAMPLE <= 0) return;
+    const pick = results.filter((r) => done.has(r.uid)).sort(() => Math.random() - 0.5)
+      .slice(0, CFG.AUDIT_SAMPLE);
+    if (!pick.length) return;
+    say('info', 'AUDIT', `Re-checking ${pick.length} remembered item(s) with Fab to make sure ` +
+        'the memory is correct...');
+    let wrong = 0;
+    const sigs = [];
+    for (const item of pick) {
+      if (window.stopClaim) return;
+      const r = await claim(item, null, { ignoreFlags: true });
+      if (r.ok) { wrong++; noteClaimed(item, r); }
+      else if (r.sig) sigs.push(r.sig);
+    }
+    if (wrong > 0) {
+      recheckAll = true;
+      say('warn', 'MEMORY', `${wrong} of ${pick.length} remembered items were NOT in your library, ` +
+          'so the memory was wrong (they have just been added). This session checks every item ' +
+          'with Fab instead of trusting the memory.');
     } else {
-      failCount++; consecFails++;
-      failed.add(item.uid); save(FAIL_KEY, failed);
-      addRow(item.title, item.uid, 'Failed', r.why);
-      say('warn', 'FAIL', `${item.title} - ${r.why}. Skipping this item and continuing.`);
-      if (consecFails >= CFG.MAX_CONSEC_FAILS) {
-        throw new Fatal(`${CFG.MAX_CONSEC_FAILS} items failed in a row. ` +
-                        'Stopping to be safe - see Troubleshooting in the PDF.');
-      }
+      if (sigs.length >= 2 && sigs.every((x) => x === sigs[0])) ownedSig = sigs[0];
+      say('ok', 'AUDIT', 'The memory matches Fab - remembered items are skipped quickly.');
     }
   }
 
@@ -602,11 +842,14 @@
         if (idx >= items.length) return;
         if (id >= speed.conc) { await sleep(400); continue; }   // slowed down: this worker rests
         const item = items[idx++];
-        if (inflight.has(item.uid) || done.has(item.uid)) continue;
+        if (inflight.has(item.uid) || (!recheckAll && done.has(item.uid))) continue;
         inflight.add(item.uid); active++;
         try { await handle(item, states ? states.get(item.uid) : null); }
         catch (e) { fatal = fatal || e; }
         finally { active--; inflight.delete(item.uid); }
+        if (mode === 'patient' && !fatal && !window.stopClaim) {
+          await sleep(rand(CFG.PATIENT_CLAIM_DELAY));   // PATIENT mode: human-like pause
+        }
       }
     };
     await Promise.all(Array.from({ length: CFG.CONCURRENCY }, (_, i) => worker(i)));
@@ -627,7 +870,9 @@
     base.set('is_free', '1');   // never touch paid items
     const sig = [...base.entries()].map(([k, v]) => `${k}=${v}`).sort().join('&');
     const CURSOR_KEY = CURSOR_PREFIX + sig;
-    let cursor = localStorage.getItem(CURSOR_KEY) || null;
+    const savedCursor = lsGet(CURSOR_KEY) || null;
+    let cursor = CFG.RESUME_SAVED_POSITION ? savedCursor : null;
+    if (!CFG.RESUME_SAVED_POSITION && savedCursor) lsDel(CURSOR_KEY);
     say('info', 'INFO', `Search built from ${source}: ?${base.toString()}`);
     if (cursor) say('info', 'INFO', 'Resuming from the page position saved last time.');
 
@@ -642,14 +887,20 @@
           say('warn', 'WARN', 'The saved page position was rejected by Fab. ' +
               'Starting again from page 1 (items already handled are skipped).');
           cursor = null;
-          localStorage.removeItem(CURSOR_KEY);
+          lsDel(CURSOR_KEY);
           continue;
         }
         throw new Fatal(`Fab did not return the item list (HTTP ${sRes.status}). ` +
                         'Refresh the page, check you are logged in, and try again later.');
       }
       const page = await sRes.json();
-      const results = page.results || [];
+      const rawResults = Array.isArray(page.results) ? page.results : [];
+      const results = rawResults.filter((r) => r && okUid(r.uid))
+        .map((r) => ({ ...r, title: cleanText(r.title, 120) || r.uid }));
+      if (results.length < rawResults.length) {
+        say('warn', 'WARN', `Ignored ${rawResults.length - results.length} item(s) with an ` +
+            'unexpected ID format.');
+      }
       say('info', 'PAGE', `Loaded ${results.length} items.`);
       if (!results.length) {
         endReason = 'No more items in this list';
@@ -676,18 +927,26 @@
         if (window.stopClaim) break;
         runStart = Date.now();
         phase = 'run';
+        await auditMemory(results);
+        if (window.stopClaim) break;
       }
 
       // Layer 1: items this script already handled. Layer 2: Fab's own ownership data.
       const fresh = [];
       for (const item of results) {
-        if (done.has(item.uid) || failed.has(item.uid)) skippedCache++;
+        if ((!recheckAll && done.has(item.uid)) || failed.has(item.uid) ||
+            ownedSeen.has(item.uid)) skippedCache++;
         else fresh.push(item);
       }
       const states = fresh.length ? await fetchStates(fresh.map((r) => r.uid)) : null;
 
       // Layers 3-5 (details flag, server reply, "not claimable") run inside claim().
       await runPool(fresh, states);
+      if (retryLater.length && !window.stopClaim && !capReached) {
+        const again = retryLater.splice(0);
+        say('info', 'RETRY', `Retrying ${again.length} item(s) one at a time...`);
+        await runPool(again, states);
+      }
       if (capReached) {
         endReason = `Session cap of ${CFG.MAX_PER_RUN} claims reached`;
         say('ok', 'DONE', `Session cap of ${CFG.MAX_PER_RUN} claims reached - this is normal. ` +
@@ -696,15 +955,16 @@
       }
       if (window.stopClaim) break;
 
-      const next = page.cursors && page.cursors.next;
+      const next = (page.cursors && typeof page.cursors.next === 'string' &&
+                    page.cursors.next.length <= 2000) ? page.cursors.next : null;
       if (!next || next === cursor) {
         endReason = 'Reached the last page of this list';
         say('ok', 'DONE', 'Reached the last page of this list.');
-        localStorage.removeItem(CURSOR_KEY);
+        lsDel(CURSOR_KEY);
         break;
       }
       cursor = next;
-      localStorage.setItem(CURSOR_KEY, cursor);
+      lsSet(CURSOR_KEY, cursor);
       await sleep(rand(CFG.PAGE_DELAY));
     }
     if (!endReason && window.stopClaim) {
@@ -724,6 +984,7 @@
   clearInterval(ticker);
   window.stopClaim = true;                               // make sure no worker keeps running
   window.removeEventListener('beforeunload', guard);
+  releaseLock();
   session.endedAt = new Date().toISOString();
   session.endReason = endReason || 'Finished';
   session.saved = downloadReport(session);
@@ -743,5 +1004,12 @@
     : /last page|No more/i.test(endReason)
       ? 'This list is finished. Open another supported page to continue.'
     : 'Run the script again any time - it resumes where it stopped.';
+  if (claimed === 0 && !hadError && (skippedCache > 0 || ownedCount > 0 || skippedOdd > 0)) {
+    say('warn', 'WHY', `Nothing new was claimed: ${skippedCache} item(s) were already remembered ` +
+        `as handled, ${ownedCount} were already in your library, ${skippedOdd} were refused as ` +
+        `not claimable, ${failCount} failed.`);
+    say('info', 'WHY', 'If the page (after a refresh) still shows items WITHOUT "Saved in My ' +
+        'Library", type  fabForgetMemory()  in the Console, then run the script again.');
+  }
   say('info', 'NEXT', nextStep);
 })();

@@ -15,11 +15,11 @@ CSV report and saved progress, so you can switch at any time.
 
 | | **Normal edition** | **Blaze edition** |
 |---|---|---|
-| Script | `Fab_Asset_Claimer_V1.05.js` | `Fab_Asset_Claimer_Blaze_V1.00.js` |
-| Speed | One item every 6-12 s, with rests | Several items at once, no fixed waiting |
+| Script | `Fab_Asset_Claimer_V1.07.js` | `Fab_Asset_Claimer_Blaze_V1.02.js` |
+| Speed | One item every 6-12 s, with rests | Soft start, then up to 3 items at once (adapts to Fab's limits) |
 | Risk of hitting Fab's limits | Low | Higher (it slows itself down when Fab pushes back) |
 | Best for | Long, unattended runs | Quick catch-up while you watch |
-| Guide | [PDF](docs/Fab_Asset_Claimer_V1.05.pdf) | [PDF](docs/Fab_Asset_Claimer_Blaze_V1.00.pdf) |
+| Guide | [PDF](docs/Fab_Asset_Claimer_V1.07.pdf) | [PDF](docs/Fab_Asset_Claimer_Blaze_V1.02.pdf) |
 
 **Not sure? Start with the normal edition.** Do not run both editions at the same time.
 
@@ -69,7 +69,7 @@ Open **one** of these pages (all end in `?is_free=1`), then run the script:
    free item once (accepts Fab's terms).
 2. Open one of the supported pages above.
 3. Press **F12**, open the **Console** tab, type `allow pasting` and press Enter (needed once per browser).
-4. Open `Fab_Asset_Claimer_V1.05.js`, copy everything, paste into the Console, press **Enter**.
+4. Open `Fab_Asset_Claimer_V1.07.js`, copy everything, paste into the Console, press **Enter**.
    (Firefox: if nothing happens, press Ctrl+B for the multi-line editor, paste, then Ctrl+Enter.)
 5. Compare the `[CHECK]` item names with the page; if they do not match, type `stopClaim = true`.
 6. **Do not refresh, close or leave the page while it runs** - the script lives inside that page and stops
@@ -83,7 +83,7 @@ After every session a file `Fab_Asset_Claimer_Session_YYYY-MM-DD_HH-MM-SS.csv` i
 if you prefer). Open it in Excel. A session cut off by a refresh is saved as `..._RECOVERED.csv` on the next
 run. Type `fabSaveReport()` in the Console to save a snapshot at any time.
 
-Full illustrated tutorial: [`docs/Fab_Asset_Claimer_V1.05.pdf`](docs/Fab_Asset_Claimer_V1.05.pdf)
+Full illustrated tutorial: [`docs/Fab_Asset_Claimer_V1.07.pdf`](docs/Fab_Asset_Claimer_V1.07.pdf)
 
 ## Settings
 
@@ -109,8 +109,30 @@ The PDF has a full "Common Bugs & Troubleshooting" section. The most common case
   accept any terms window, then run again.
 - **Red `GET ... 400 (Bad Request)` line or a badge like "616 errors"**: printed by the browser / the Fab
   website, not by the script. Only the colored tags from the script matter.
+- **Red `POST ... 429 (Too Many Requests)` or `Effect error: AxiosError ... status code 429` lines**: printed by the browser and by Fab's own
+  page code, not by the script. They only confirm that Fab is limiting your connection; the script waits as long as Fab asks (often 10 minutes).
+  Do not scroll, click or run big downloads meanwhile.
+- **Yellow `[NET]` messages**: your internet connection hiccuped; the script retries up to 3 times.
+- **Items still show "From Free" after a run**: refresh the Fab page. If items without "Saved in My Library" are still skipped,
+  type `fabForgetMemory()` in the Console and run the script again.
 - **No CSV appeared**: check the browser's Downloads folder; allow downloads for fab.com; if asked, allow
   multiple downloads.
+
+## Security
+
+- Talks **only to https://www.fab.com** (every request is checked against an allow-list), sends nothing anywhere else,
+  never asks for or stores your password, and uses **no external code or libraries**.
+- A script pasted into the Console can do anything you could do on that page: **only run a copy you have verified**,
+  and **never paste code from anyone else**.
+
+**Verify your download** (PowerShell, in the folder containing the file; download from the *Release* page):
+
+```powershell
+Get-FileHash .\Fab_Asset_Claimer_V1.07.js -Algorithm SHA256
+```
+
+The value must match the one in `SHA256SUMS.txt` and in the release notes. A short risk register and the vulnerability
+reporting process are in [SECURITY.md](SECURITY.md) and [docs/RISK_REGISTER.md](docs/RISK_REGISTER.md).
 
 ## Disclaimer
 
